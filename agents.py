@@ -2,12 +2,15 @@
 Agent creation and configuration module.
 
 This module creates all specialized agents for the clinical workflow.
+Supports both OpenAI and Google Gemini as LLM backends.
 """
 
-from langgraph.prebuilt import create_react_agent
-from langchain_openai import ChatOpenAI
+from typing import Optional
 
-from config import settings
+from loguru import logger
+from langgraph.prebuilt import create_react_agent
+
+from llm_factory import get_llm
 from prompts import (
     AGENT_DIAGNOSIS_PROMPT,
     AGENT_RAG_PROMPT,
@@ -34,17 +37,20 @@ from tools import (
 )
 
 
-# Initialize LLM model
-model = ChatOpenAI(model=settings.OPENAI_MODEL, api_key=settings.OPENAI_API_KEY)
-
-
-def create_all_agents():
+def create_all_agents(llm_provider: Optional[str] = None):
     """
     Create all specialized agents for the clinical workflow.
-    
+
+    Args:
+        llm_provider: 'openai' or 'gemini'. Falls back to the context-var
+                      value (set per-request) then to DEFAULT_LLM_PROVIDER.
+
     Returns:
-        Dictionary mapping agent names to agent instances
+        Dictionary mapping agent names to agent instances.
     """
+    model = get_llm(llm_provider)
+    logger.info(f"[Agents] Creating 10 clinical agents with provider={llm_provider} model={model.model_name if hasattr(model, 'model_name') else '?'}")
+
     agents = {
         "diagnosis_agent": create_react_agent(
             model=model,
@@ -107,28 +113,40 @@ def create_all_agents():
             prompt=AGENT_REPORT_FORMATTING_PROMPT
         ),
     }
-    
+
+    logger.info(f"[Agents] All 10 agents created: {list(agents.keys())}")
     return agents
 
 
-def create_supervisor_workflow():
+def create_supervisor_workflow(llm_provider: Optional[str] = None):
     """
-    Create and compile the supervisor workflow.
-    
+    Create and compile the supervisor workflow for the given LLM provider.
+
+    Args:
+        llm_provider: 'openai' or 'gemini'. Falls back to context-var then
+                      DEFAULT_LLM_PROVIDER.
+
     Returns:
-        Compiled supervisor workflow application
+        Compiled supervisor workflow application.
     """
     from langgraph_supervisor import create_supervisor
     from prompts import SUPERVISOR_PROMPT
-    
-    agents = create_all_agents()
+
+    logger.info(f"[Supervisor] Creating supervisor workflow with provider={llm_provider}")
+
+    model = get_llm(llm_provider)
+    agents = create_all_agents(llm_provider)
     agent_list = list(agents.values())
-    
+
+    logger.info(f"[Supervisor] Building supervisor graph with {len(agent_list)} agents")
+
     workflow = create_supervisor(
         agent_list,
         model=model,
         prompt=SUPERVISOR_PROMPT
     )
-    
-    return workflow.compile()
+
+    compiled = workflow.compile()
+    logger.info(f"[Supervisor] Workflow compiled successfully for provider={llm_provider}")
+    return compiled
 

@@ -2,6 +2,8 @@
 
 import os
 import uuid
+import base64
+from pathlib import Path
 import json
 import asyncio
 from datetime import datetime
@@ -9,8 +11,8 @@ from typing import Dict, Any, Optional
 from contextlib import asynccontextmanager
 
 import aiohttp
+from aiohttp import client_exceptions as aiohttp_client_exc
 import httpx
-from dotenv import load_dotenv
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, BackgroundTasks, HTTPException, Request, UploadFile, File
 from fastapi.responses import JSONResponse
 from loguru import logger
@@ -34,12 +36,14 @@ from pipecat.observers.loggers.user_bot_latency_log_observer import UserBotLaten
 
 LATENCY_OBSERVER_AVAILABLE = True
 
+# Project root (parent of `api/`) — prompt files are always loaded from here
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 from config import settings
+from llm_factory import get_openai_compat_params
 
 # Try to import RAG components (optional, for endpoints only)
-
-
-load_dotenv(override=True)
+# Environment is loaded once from project-root `.env` in config.py
 
 # Initialize router
 voice_router = APIRouter(prefix="/voice", tags=["voice"])
@@ -87,16 +91,46 @@ async def close_global_session():
 
 
 def load_prompt_from_file(filepath: str) -> str:
-    """Load prompt content from a markdown file."""
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
+    """Load prompt content from a markdown file under the project root."""
+    path = Path(filepath)
+    if not path.is_absolute():
+        path = _PROJECT_ROOT / filepath
+
+    default_voice = (
+        "You are SwasthyaAI, a Hindi health-assistant on a phone call. "
+        "Reply only in simple spoken Hindi (Devanagari). Do not use emoji. "
+        "Keep answers short. You give general health guidance, not a diagnosis."
+    )
+
+    def _read(p: Path) -> str:
+        with open(p, "r", encoding="utf-8") as f:
             return f.read().strip()
+
+    try:
+        content = _read(path)
     except FileNotFoundError:
-        logger.warning(f"Prompt file {filepath} not found, using default prompt")
-        return "You are a helpful voice assistant responding via phone call. Speak concisely."
+        logger.warning(f"Prompt file {path} not found, using default prompt")
+        return default_voice
     except Exception as e:
-        logger.error(f"Error loading prompt from {filepath}: {e}")
-        return "You are a helpful voice assistant responding via phone call. Speak concisely."
+        logger.error(f"Error loading prompt from {path}: {e}")
+        return default_voice
+
+    # Detect corrupted / placeholder files (e.g. only the word "string")
+    if len(content) < 80 or content.lower() in ("string", "none", "null"):
+        logger.error(
+            f"Prompt file {path} is invalid or too short ({len(content)} chars); "
+            "trying outbound_prompt.md fallback"
+        )
+        fallback = _PROJECT_ROOT / "outbound_prompt.md"
+        try:
+            fb = _read(fallback)
+            if len(fb) >= 80:
+                return fb
+        except OSError:
+            pass
+        return default_voice
+
+    return content
 
 
 def make_ws_url(stream_id: str, call_id: Optional[str] = None) -> str:
@@ -170,23 +204,19 @@ async def send_call_webhook(
         # Get call information
         call_data = call_info or {}
         
-        # Use "to" phone number as the primary phone number for webhook
-        phone_number = call_data.get("to", "unknown")
-        if phone_number == "unknown":
-            # Fallback to "from" if "to" is not available
-            phone_number = call_data.get("from", "unknown")
-        
         # Prepare webhook payload
         payload = {
             "stream_id": stream_id,
             "call_id": call_id,
-            "phone_number": phone_number,  # Use "to" phone number as primary identifier
             "call_info": {
                 "from": call_data.get("from", "unknown"),
                 "to": call_data.get("to", "unknown"),
                 "direction": call_data.get("direction", "unknown"),
                 "status": call_data.get("status", "ended"),
                 "websocket_url": call_data.get("websocket_url"),
+                "supabase_user_id": call_data.get("supabase_user_id"),
+                "llm_provider": call_data.get("llm_provider", "openai"),
+                "provider": call_data.get("provider", "telnyx"),
             },
             "transcript": {
                 "full_text": full_transcript,
@@ -213,28 +243,40 @@ async def send_call_webhook(
                 logger.warning(
                     f"Webhook returned status {response.status} for call {call_id}: {error_text}"
                 )
+    except aiohttp_client_exc.ClientConnectorError as e:
+        logger.warning(
+            f"Webhook unreachable for call {call_id} ({settings.WEBHOOK_URL}): {e}"
+        )
     except Exception as e:
         # Don't fail the call cleanup if webhook fails
         logger.exception(f"Error sending webhook for call {call_id}: {e}")
 
 
-async def run_inbound_pipeline(websocket: WebSocket, stream_id: str, call_id: str):
+async def run_inbound_pipeline(
+    websocket: WebSocket,
+    stream_id: str,
+    call_id: str,
+    llm_provider: str = "openai",
+):
     """Run the Pipecat pipeline for inbound calls with optimized real-time performance."""
-    logger.info(f"Starting INBOUND pipeline for stream_id={stream_id}, call_id={call_id}")
-    
+    logger.info(
+        f"Starting INBOUND pipeline for stream_id={stream_id}, "
+        f"call_id={call_id}, llm_provider={llm_provider}"
+    )
+
     # Use global session for connection pooling
     session = await get_global_session()
 
     # Load inbound prompt
     inbound_prompt = load_prompt_from_file("inbound_prompt.md")
 
-    # Initialize services
-    llm_service = OpenAILLMService(api_key=settings.OPENAI_API_KEY)
+    # Initialize LLM service — Gemini uses its OpenAI-compatible endpoint
+    llm_params = get_openai_compat_params(llm_provider)
+    llm_service = OpenAILLMService(**llm_params)
     stt_service = SarvamSTTService(
         api_key=settings.SARVAM_API_KEY,
         model="saarika:v2.5",
-        # params=SarvamSTTService.InputParams(language=Language.HI)
-
+        # No language param = auto-detect across 12 Indian languages
     )
     tts_service = SarvamTTSService(
         api_key=settings.SARVAM_API_KEY,
@@ -242,8 +284,12 @@ async def run_inbound_pipeline(websocket: WebSocket, stream_id: str, call_id: st
         model="bulbul:v2",
         aiohttp_session=session,
         sample_rate=8000,
-        params=SarvamTTSService.InputParams(language=Language.HI,output_audio_codec="linear16",enable_preprocessing=True)
+        params=SarvamTTSService.InputParams(language=Language.HI, output_audio_codec="linear16", enable_preprocessing=True)
     )
+
+    # Dynamic language switcher — updates TTS language when STT detects a new language
+    from services.language_detect import LanguageDetectTTSSwitcher
+    language_switcher = LanguageDetectTTSSwitcher(default_language=Language.HI)
 
     # Set up context with inbound prompt
     initial_system_message = {
@@ -287,8 +333,9 @@ async def run_inbound_pipeline(websocket: WebSocket, stream_id: str, call_id: st
     processors = [
         transport.input(),
         stt_service,
+        language_switcher,
     ]
-    
+
     processors.extend([
         context_aggregator.user(),
         llm_service,
@@ -377,22 +424,31 @@ async def run_inbound_pipeline(websocket: WebSocket, stream_id: str, call_id: st
         logger.info(f"Inbound pipeline closed for stream {stream_id}")
 
 
-async def run_outbound_pipeline(websocket: WebSocket, stream_id: str, call_id: str):
+async def run_outbound_pipeline(
+    websocket: WebSocket,
+    stream_id: str,
+    call_id: str,
+    llm_provider: str = "openai",
+):
     """Run the Pipecat pipeline for outbound calls with optimized real-time performance."""
-    logger.info(f"Starting OUTBOUND pipeline for stream_id={stream_id}, call_id={call_id}")
-    
+    logger.info(
+        f"Starting OUTBOUND pipeline for stream_id={stream_id}, "
+        f"call_id={call_id}, llm_provider={llm_provider}"
+    )
+
     # Use global session for connection pooling
     session = await get_global_session()
 
     # Load outbound prompt
     outbound_prompt = load_prompt_from_file("outbound_prompt.md")
 
-    # Initialize services
-    llm_service = OpenAILLMService(api_key=settings.OPENAI_API_KEY)
+    # Initialize LLM service — Gemini uses its OpenAI-compatible endpoint
+    llm_params = get_openai_compat_params(llm_provider)
+    llm_service = OpenAILLMService(**llm_params)
     stt_service = SarvamSTTService(
         api_key=settings.SARVAM_API_KEY,
         model="saarika:v2.5",
-        # params=SarvamSTTService.InputParams(language=language.HI)  # Fixed: Use Language.HI consistently
+        # No language param = auto-detect across 12 Indian languages
     )
     tts_service = SarvamTTSService(
         api_key=settings.SARVAM_API_KEY,
@@ -400,8 +456,12 @@ async def run_outbound_pipeline(websocket: WebSocket, stream_id: str, call_id: s
         model="bulbul:v2",
         aiohttp_session=session,
         sample_rate=8000,
-        params=SarvamTTSService.InputParams(language=Language.HI, output_audio_codec="linear16")  # Fixed: Use Language.HI consistently
+        params=SarvamTTSService.InputParams(language=Language.HI, output_audio_codec="linear16", enable_preprocessing=True)
     )
+
+    # Dynamic language switcher — updates TTS language when STT detects a new language
+    from services.language_detect import LanguageDetectTTSSwitcher
+    language_switcher = LanguageDetectTTSSwitcher(default_language=Language.HI)
 
     # Set up context with outbound prompt
     initial_system_message = {
@@ -445,8 +505,9 @@ async def run_outbound_pipeline(websocket: WebSocket, stream_id: str, call_id: s
     processors = [
         transport.input(),
         stt_service,
+        language_switcher,
     ]
-    
+
     processors.extend([
         context_aggregator.user(),
         llm_service,
@@ -542,19 +603,24 @@ async def ws_exotel_endpoint(stream_id: str, websocket: WebSocket):
     call_id = query_params.get("call_id", "")
     logger.info(f"WebSocket connection received stream_id={stream_id}, call_id={call_id}")
 
-    # Determine call direction from stored call metadata
+    # Determine call direction and LLM provider from stored call metadata
     call_info = CALLS.get(stream_id, {})
     direction = call_info.get("direction", "inbound")
-    
+    llm_provider = call_info.get("llm_provider", "openai")
+
     # Store call meta
     CALLS[stream_id] = {**call_info, "call_id": call_id, "status": "active"}
 
     try:
         # Route to appropriate pipeline based on direction
         if direction == "outbound":
-            await run_outbound_pipeline(websocket, stream_id=stream_id, call_id=call_id)
+            await run_outbound_pipeline(
+                websocket, stream_id=stream_id, call_id=call_id, llm_provider=llm_provider
+            )
         else:
-            await run_inbound_pipeline(websocket, stream_id=stream_id, call_id=call_id)
+            await run_inbound_pipeline(
+                websocket, stream_id=stream_id, call_id=call_id, llm_provider=llm_provider
+            )
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected for stream {stream_id}")
     except Exception as e:
@@ -565,58 +631,59 @@ async def ws_exotel_endpoint(stream_id: str, websocket: WebSocket):
 
 @voice_router.post("/exotel/inbound")
 async def exotel_inbound(request: Request):
-    """
-    Handle inbound call webhook from Exotel.
-    
-    When Exotel receives an inbound call, it sends a webhook to this endpoint.
-    This endpoint creates a WebSocket URL and returns it to Exotel so it can
-    connect the call to our server via WebSocket.
-    
-    Note: Exotel needs to be configured to use Stream API. The webhook response
-    tells Exotel where to connect the WebSocket for this call.
+    """Handle inbound call webhook from Exotel.
+
+    Accepts an optional `llm_provider` field ('openai' or 'gemini') in the
+    JSON payload to select the LLM backend for this call. Defaults to 'openai'.
     """
     payload = await request.json()
     logger.info(f"Incoming inbound webhook: {payload}")
-    
+
     from_number = payload.get("From") or payload.get("from") or "unknown"
     to_number = payload.get("To") or payload.get("to") or "unknown"
     call_id = payload.get("CallSid") or payload.get("call_id") or str(uuid.uuid4())
+    llm_provider = payload.get("llm_provider", "openai")
 
     stream_id = str(uuid.uuid4())
     ws_url = make_ws_url(stream_id, call_id)
 
-    # Store meta
+    # Store meta including chosen LLM provider
     CALLS[stream_id] = {
         "call_id": call_id,
         "from": from_number,
         "to": to_number,
         "direction": "inbound",
         "websocket_url": ws_url,
-        "status": "pending"
+        "llm_provider": llm_provider,
+        "status": "pending",
     }
 
-    logger.info(f"Inbound call created: stream_id={stream_id}, websocket_url={ws_url}")
-    
-    # Return response with WebSocket URL for Exotel to connect
-    # Exotel expects the WebSocket URL in the response
+    logger.info(
+        f"Inbound call created: stream_id={stream_id}, "
+        f"llm_provider={llm_provider}, websocket_url={ws_url}"
+    )
     return JSONResponse({
         "stream_id": stream_id,
         "call_id": call_id,
         "websocket_url": ws_url,
-        "StreamSid": stream_id,  # Exotel format
-        "WebsocketUrl": ws_url   # Exotel format
+        "llm_provider": llm_provider,
     })
 
 
 @voice_router.post("/exotel/outbound")
 async def exotel_outbound(payload: Dict[str, Any], background_tasks: BackgroundTasks):
-    """Handle outbound call request."""
+    """Handle outbound call request.
+
+    Accepts an optional `llm_provider` field ('openai' or 'gemini') to select
+    the LLM backend for this call. Defaults to 'openai'.
+    """
     logger.info(f"Outbound request payload: {payload}")
     if not settings.EXOTEL_ACCOUNT_SID or not settings.EXOTEL_AUTH_TOKEN:
         raise HTTPException(status_code=500, detail="Exotel credentials not configured")
 
     to_number = payload.get("to")
     from_number = payload.get("from")
+    llm_provider = payload.get("llm_provider", "openai")
     if not to_number or not from_number:
         raise HTTPException(status_code=400, detail="Both `to` and `from` are required")
 
@@ -647,153 +714,91 @@ async def exotel_outbound(payload: Dict[str, Any], background_tasks: BackgroundT
         "to": to_number,
         "direction": "outbound",
         "websocket_url": ws_url,
+        "llm_provider": llm_provider,
         "exotel_response": result,
-        "status": "initiated"
+        "status": "initiated",
     }
 
-    logger.info(f"Outbound call initiated: stream_id={stream_id}, ws_url={ws_url}")
+    logger.info(
+        f"Outbound call initiated: stream_id={stream_id}, "
+        f"llm_provider={llm_provider}, ws_url={ws_url}"
+    )
     return JSONResponse({
         "stream_id": stream_id,
         "call_id": call_id,
         "websocket_url": ws_url,
-        "exotel_response": result
+        "llm_provider": llm_provider,
+        "exotel_response": result,
     })
-
-
-@voice_router.post("/exotel/config/inbound")
-async def config_exotel_inbound(payload: Dict[str, Any]):
-    """
-    Configure the inbound call number in Exotel.
-    Sets up the webhook URL for the specified phone number to receive inbound calls.
-    
-    Request body:
-    {
-        "phone_number": "+919876543210"  # Optional, uses EXOTEL_INBOUND_NUMBER if not provided
-    }
-    """
-    if not settings.EXOTEL_ACCOUNT_SID or not settings.EXOTEL_AUTH_TOKEN:
-        raise HTTPException(status_code=500, detail="Exotel credentials not configured")
-    
-    phone_number = payload.get("phone_number") or settings.EXOTEL_INBOUND_NUMBER
-    if not phone_number:
-        raise HTTPException(
-            status_code=400, 
-            detail="Phone number is required. Provide 'phone_number' in request body or set EXOTEL_INBOUND_NUMBER in environment."
-        )
-    
-    # Determine public URL for webhook
-    protocol = "https" if "localhost" not in settings.HOST else "http"
-    host = settings.HOST
-    # If host has protocol, strip it
-    if "://" in host:
-        protocol = host.split("://")[0]
-        host = host.split("://")[1]
-    
-    base_url = f"{protocol}://{host}"
-    webhook_url = f"{base_url}/voice/exotel/inbound"
-    
-    logger.info(f"Configuring Exotel inbound number {phone_number} with webhook URL: {webhook_url}")
-    
-    auth = (settings.EXOTEL_ACCOUNT_SID, settings.EXOTEL_AUTH_TOKEN)
-    
-    # Exotel API endpoint for updating phone number configuration
-    # Format: https://api.exotel.com/v1/Accounts/{AccountSid}/PhoneNumbers/{PhoneNumberSid}
-    # First, we need to get the phone number details
-    account_sid = settings.EXOTEL_ACCOUNT_SID
-    
-    try:
-        # Get list of phone numbers to find the one we want to configure
-        phone_numbers_url = f"{settings.EXOTEL_API_BASE}/{account_sid}/PhoneNumbers"
-        
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            # Fetch phone numbers
-            resp = await client.get(phone_numbers_url, auth=auth)
-            if resp.status_code >= 400:
-                logger.error(f"Failed to fetch Exotel phone numbers: {resp.status_code} {resp.text}")
-                raise HTTPException(
-                    status_code=502, 
-                    detail=f"Exotel API error while fetching phone numbers: {resp.text}"
-                )
-            
-            phone_numbers_data = resp.json()
-            # Exotel API response format may vary, try common patterns
-            phone_numbers = (
-                phone_numbers_data.get("data", {}).get("phone_numbers", []) or
-                phone_numbers_data.get("phone_numbers", []) or
-                phone_numbers_data.get("data", []) or
-                []
-            )
-            
-            # Find the phone number we want to configure
-            phone_number_sid = None
-            normalized_target = phone_number.replace("+", "").replace(" ", "").replace("-", "")
-            
-            for num in phone_numbers:
-                num_value = num.get("phone_number") or num.get("number") or num.get("PhoneNumber") or ""
-                normalized_num = num_value.replace("+", "").replace(" ", "").replace("-", "")
-                
-                if normalized_num == normalized_target:
-                    phone_number_sid = num.get("phone_number_sid") or num.get("sid") or num.get("PhoneNumberSid")
-                    break
-            
-            if not phone_number_sid:
-                # If phone number not found, try to configure it directly
-                # Some Exotel setups allow direct configuration via the number itself
-                logger.warning(f"Phone number {phone_number} not found in account. Attempting direct configuration.")
-                phone_number_sid = phone_number
-            
-            # Update phone number configuration with webhook URL
-            # Exotel uses different endpoints for different configurations
-            # Try the IncomingPhoneNumber update endpoint
-            update_url = f"{settings.EXOTEL_API_BASE}/{account_sid}/IncomingPhoneNumbers/{phone_number_sid}"
-            
-            update_payload = {
-                "VoiceUrl": webhook_url,
-                "StatusCallback": webhook_url,
-            }
-            
-            # Try POST first (create/update)
-            resp = await client.post(update_url, json=update_payload, auth=auth)
-            
-            # If POST fails, try PUT
-            if resp.status_code >= 400:
-                resp = await client.put(update_url, json=update_payload, auth=auth)
-            
-            if resp.status_code >= 400:
-                logger.error(f"Failed to configure Exotel phone number: {resp.status_code} {resp.text}")
-                # Return a warning but don't fail - configuration might need to be done via dashboard
-                return JSONResponse({
-                    "status": "warning",
-                    "message": f"Could not automatically configure phone number via API. Status: {resp.status_code}",
-                    "phone_number": phone_number,
-                    "webhook_url": webhook_url,
-                    "note": "You may need to configure the webhook URL manually in Exotel dashboard. Set the webhook URL to: " + webhook_url,
-                    "api_response": resp.text
-                })
-            
-            result = resp.json()
-            logger.info(f"Successfully configured Exotel inbound number {phone_number}")
-            
-            return JSONResponse({
-                "status": "success",
-                "message": f"Inbound call number {phone_number} configured successfully",
-                "phone_number": phone_number,
-                "webhook_url": webhook_url,
-                "exotel_response": result
-            })
-            
-    except httpx.HTTPError as e:
-        logger.exception(f"HTTP error configuring Exotel inbound number: {e}")
-        raise HTTPException(status_code=502, detail=f"Exotel API connection error: {str(e)}")
-    except Exception as e:
-        logger.exception(f"Error configuring Exotel inbound number: {e}")
-        raise HTTPException(status_code=500, detail=f"Error configuring inbound number: {str(e)}")
 
 
 @voice_router.get("/calls")
 async def get_calls():
     """List active/initiated calls for debugging."""
     return CALLS
+
+
+@voice_router.get("/exotel/phone-numbers")
+async def exotel_list_phone_numbers():
+    """List incoming phone numbers on the Exotel account (when credentials are configured)."""
+    sid = settings.EXOTEL_ACCOUNT_SID
+    token = settings.EXOTEL_AUTH_TOKEN
+    if not sid or not token:
+        return JSONResponse(
+            {
+                "count": 0,
+                "numbers": [],
+                "note": "Set EXOTEL_SID and EXOTEL_API_TOKEN on the server to list numbers.",
+            }
+        )
+    auth_b64 = base64.b64encode(f"{sid}:{token}".encode()).decode()
+    base = settings.EXOTEL_API_BASE.rstrip("/")
+    url = f"{base}/Accounts/{sid}/IncomingPhoneNumbers.json"
+    session = await get_global_session()
+    headers = {"Authorization": f"Basic {auth_b64}", "Accept": "application/json"}
+    try:
+        async with session.get(url, headers=headers) as resp:
+            text = await resp.text()
+            if resp.status >= 400:
+                logger.warning("Exotel IncomingPhoneNumbers %s: %s", resp.status, text[:400])
+                return JSONResponse(
+                    {
+                        "count": 0,
+                        "numbers": [],
+                        "note": f"Exotel returned HTTP {resp.status}. Verify EXOTEL_API_BASE for your region.",
+                    }
+                )
+            try:
+                body = json.loads(text)
+            except json.JSONDecodeError:
+                return JSONResponse(
+                    {"count": 0, "numbers": [], "note": "Could not parse Exotel JSON response."}
+                )
+            entries = body.get("IncomingPhoneNumbers") or body.get("incoming_phone_numbers") or []
+            if isinstance(entries, dict):
+                inner = entries.get("IncomingPhoneNumber")
+                if isinstance(inner, list):
+                    entries = inner
+                elif isinstance(inner, dict):
+                    entries = [inner]
+                else:
+                    entries = [entries] if entries else []
+            rows = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                pn = e.get("PhoneNumber") or e.get("phone_number")
+                rows.append(
+                    {
+                        "phone_number": pn,
+                        "id": e.get("Sid") or e.get("sid"),
+                        "status": e.get("Status") or e.get("status"),
+                    }
+                )
+            return JSONResponse({"count": len(rows), "numbers": rows})
+    except Exception as e:
+        logger.exception("exotel_list_phone_numbers: %s", e)
+        return JSONResponse({"count": 0, "numbers": [], "note": str(e)})
 
 
 @voice_router.post("/rag/upload-pdf")

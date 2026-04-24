@@ -1,6 +1,6 @@
 """LanceDB vector database service."""
 
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 import lancedb
 import pandas as pd
@@ -98,4 +98,44 @@ class LanceDBService:
             })
         
         return hits
+
+    def list_sources(self, table_name: str = None) -> List[str]:
+        """Return sorted unique ``source`` values in the table (full scan; OK for modest corpora)."""
+        table_name = table_name or settings.LANCEDB_TABLE_NAME
+        try:
+            table = self.db.open_table(table_name)
+        except Exception:
+            return []
+        try:
+            df = table.to_pandas()
+        except Exception:
+            return []
+        if df is None or df.empty or "source" not in df.columns:
+            return []
+        vals = {str(s).strip() for s in df["source"].dropna().unique() if str(s).strip()}
+        return sorted(vals)
+
+    def search_by_text(
+        self,
+        query_text: str,
+        top_k: int = 5,
+        source: Optional[str] = None,
+        table_name: str = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Embed ``query_text`` and vector-search LanceDB, optionally filtering by ``source``.
+        """
+        if not query_text or not str(query_text).strip():
+            return []
+        q = str(query_text).strip()
+        vec = settings.embedding_model.encode(
+            q,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        ).tolist()
+        fetch_k = top_k * 20 if source else top_k
+        hits = self.search(vec, top_k=max(fetch_k, top_k), table_name=table_name)
+        if source:
+            hits = [h for h in hits if (h.get("source") or "") == source]
+        return hits[:top_k]
 

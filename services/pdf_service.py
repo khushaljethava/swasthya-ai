@@ -75,7 +75,7 @@ class PDFService:
         source: str
     ) -> List[Dict[str, Any]]:
         """
-        Create embeddings for text chunks using OpenAI embeddings API.
+        Create embeddings for text chunks using Sentence Transformers.
         
         Args:
             chunks: List of text chunks with metadata
@@ -87,16 +87,18 @@ class PDFService:
         # Extract texts for batch embedding
         texts = [chunk["text"] for chunk in chunks]
         
-        # Create embeddings using OpenAI API (batch processing)
-        embeddings = settings.create_embeddings(
+        # Create embeddings using sentence transformers (batch processing)
+        embeddings = settings.embedding_model.encode(
             texts,
+            convert_to_numpy=True,
+            show_progress_bar=False,
             batch_size=settings.EMBEDDING_BATCH_SIZE
         )
         
         # Prepare data for LanceDB
         data = []
         for i, chunk in enumerate(chunks):
-            embedding = embeddings[i]  # Already a list of floats
+            embedding = embeddings[i].tolist()  # Convert numpy array to list
             doc_id = str(uuid.uuid4())
             
             data.append({

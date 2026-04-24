@@ -217,7 +217,103 @@ curl -X POST "http://localhost:8000/upload_pdf" \
 
 ### Voice Agent Endpoints
 
-#### 3. List Active Calls
+#### 3. Inbound Call Webhook
+
+**POST** `/voice/exotel/inbound`
+
+Handles inbound call webhook from Exotel. Creates a new call session and returns WebSocket connection details.
+
+**Request Body:**
+```json
+{
+  "From": "+919876543210",
+  "To": "+911234567890",
+  "CallSid": "call_12345",
+  "Direction": "inbound"
+}
+```
+
+**Request Parameters:**
+- `From` (string): Caller phone number
+- `To` (string): Called phone number
+- `CallSid` (string, optional): Exotel call ID
+- Additional Exotel webhook parameters may be included
+
+**Response:**
+```json
+{
+  "stream_id": "550e8400-e29b-41d4-a716-446655440000",
+  "call_id": "call_12345",
+  "websocket_url": "wss://your-domain.com/ws/exotel/550e8400-e29b-41d4-a716-446655440000?call_id=call_12345"
+}
+```
+
+**Response Fields:**
+- `stream_id` (string): Unique stream identifier for this call
+- `call_id` (string): Call identifier
+- `websocket_url` (string): WebSocket URL for Exotel to connect to
+
+**Example:**
+```bash
+curl -X POST "http://localhost:8000/voice/exotel/inbound" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "From": "+919876543210",
+    "To": "+911234567890",
+    "CallSid": "call_12345"
+  }'
+```
+
+#### 4. Initiate Outbound Call
+
+**POST** `/voice/exotel/outbound`
+
+Initiates an outbound call through Exotel. Creates a call session and triggers the call.
+
+**Request Body:**
+```json
+{
+  "from": "+911234567890",
+  "to": "+919876543210"
+}
+```
+
+**Request Parameters:**
+- `from` (string, required): Phone number to call from (Exotel number)
+- `to` (string, required): Phone number to call to
+
+**Response:**
+```json
+{
+  "stream_id": "550e8400-e29b-41d4-a716-446655440000",
+  "call_id": "550e8400-e29b-41d4-a716-446655440001",
+  "websocket_url": "wss://your-domain.com/ws/exotel/550e8400-e29b-41d4-a716-446655440000?call_id=550e8400-e29b-41d4-a716-446655440001",
+  "exotel_response": {
+    "Call": {
+      "Sid": "exotel_call_id",
+      "Status": "queued"
+    }
+  }
+}
+```
+
+**Response Fields:**
+- `stream_id` (string): Unique stream identifier for this call
+- `call_id` (string): Generated call identifier
+- `websocket_url` (string): WebSocket URL for Exotel to connect to
+- `exotel_response` (object): Response from Exotel API
+
+**Example:**
+```bash
+curl -X POST "http://localhost:8000/voice/exotel/outbound" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "+911234567890",
+    "to": "+919876543210"
+  }'
+```
+
+#### 5. List Active Calls
 
 **GET** `/voice/calls`
 
@@ -233,6 +329,7 @@ Returns a list of all active/initiated calls for debugging purposes.
     "from": "+919876543210",
     "to": "+911234567890",
     "direction": "inbound",
+    "websocket_url": "wss://your-domain.com/ws/exotel/stream_id_1?call_id=call_12345",
     "status": "active"
   },
   "stream_id_2": {
@@ -240,6 +337,7 @@ Returns a list of all active/initiated calls for debugging purposes.
     "from": "+911234567890",
     "to": "+919876543210",
     "direction": "outbound",
+    "websocket_url": "wss://your-domain.com/ws/exotel/stream_id_2?call_id=call_67890",
     "status": "initiated"
   }
 }
@@ -250,6 +348,27 @@ Returns a list of all active/initiated calls for debugging purposes.
 curl -X GET "http://localhost:8000/voice/calls"
 ```
 
+#### 6. WebSocket Endpoint
+
+**WebSocket** `/ws/exotel/{stream_id}`
+
+WebSocket endpoint for real-time voice communication with Exotel. This endpoint handles bidirectional audio streaming for voice calls.
+
+**Path Parameters:**
+- `stream_id` (string, required): Stream identifier from the inbound/outbound call endpoints
+
+**Query Parameters:**
+- `call_id` (string, optional): Call identifier for tracking
+
+**Connection:**
+- Protocol: WebSocket (WSS for production)
+- Audio Format: Linear16 PCM, 8000 Hz sample rate
+- Serialization: Exotel frame format
+
+**Example:**
+```javascript
+const ws = new WebSocket('wss://your-domain.com/ws/exotel/550e8400-e29b-41d4-a716-446655440000?call_id=call_12345');
+```
 
 ### RAG Endpoints (Voice Router)
 

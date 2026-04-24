@@ -8,9 +8,9 @@ import json
 from typing import Dict, Any, Optional
 
 from langchain_core.tools import tool
-from openai import OpenAI
 
 from config import settings
+from llm_factory import get_llm
 from services.lancedb_service import LanceDBService
 from services.search_service import SearchService
 from prompts import (
@@ -41,24 +41,42 @@ def _get_search_service() -> SearchService:
     return _search_service
 
 
-def _call_openai(prompt: str, model: str = None) -> str:
+def _extract_text(content) -> str:
     """
-    Helper function to call OpenAI API.
-    
+    Normalise an LLM response content value to a plain string.
+
+    OpenAI always returns a str; Gemini may return a list of parts such as
+    [{"type": "text", "text": "..."}, ...] (multimodal format).
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(part.get("text", ""))
+            else:
+                parts.append(str(part))
+        return "".join(parts)
+    return str(content)
+
+
+def _call_llm(prompt: str) -> str:
+    """
+    Call the LLM selected for the current request context.
+
+    The provider (openai/gemini) is read from the per-request context variable
+    set by set_llm_provider() in the API handler before invoking the workflow.
+
     Args:
-        prompt: Prompt text
-        model: Model name (defaults to settings.OPENAI_MODEL)
-        
+        prompt: Prompt text to send to the model.
+
     Returns:
-        Response content
+        Response content string.
     """
-    model = model or settings.OPENAI_MODEL
-    client = OpenAI(api_key=settings.OPENAI_API_KEY)
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return response.choices[0].message.content
+    llm = get_llm()
+    result = llm.invoke(prompt)
+    return _extract_text(result.content)
 
 
 def _parse_json_input(json_str: str, default: Any = None) -> Any:
@@ -91,7 +109,7 @@ def diagnose_transcript(transcript: str) -> str:
     Returns a JSON string with keys: symptoms, red_flags, probable_conditions, summary, confidence.
     """
     prompt = get_diagnose_transcript_prompt(transcript)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -105,8 +123,12 @@ def query_clinical_guidelines(keywords: str, top_k: int = 5) -> str:
     Returns a JSON string with list of hits: [{"id":..., "text":..., "source":..., "score":...}, ...]
     """
     try:
-        # Create query embedding using OpenAI
-        query_embedding = settings.create_embedding(keywords)
+        # Create query embedding
+        query_embedding = settings.embedding_model.encode(
+            keywords,
+            convert_to_numpy=True,
+            show_progress_bar=False
+        ).tolist()
         
         # Search LanceDB
         hits = _lancedb_service.search(query_embedding, top_k=top_k)
@@ -157,7 +179,7 @@ def evaluate_patient_report(
     news_hits = _parse_json_input(news_hits_json, [])
     
     prompt = get_evaluate_patient_report_prompt(diagnosis, rag_hits, news_hits, transcript)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -174,7 +196,7 @@ def apply_clinical_rules(diagnosis_json: str, symptoms_json: str) -> str:
     symptoms = _parse_json_input(symptoms_json, {})
     
     prompt = get_apply_clinical_rules_prompt(diagnosis, symptoms)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -194,7 +216,7 @@ def compute_risk_scores(
     symptoms = _parse_json_input(symptoms_json, {})
     
     prompt = get_compute_risk_scores_prompt(diagnosis, symptoms, patient_age, comorbidities)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -213,7 +235,7 @@ def differential_diagnosis(
     rag_hits = _parse_json_input(rag_hits_json, [])
     
     prompt = get_differential_diagnosis_prompt(symptoms, rag_hits, clinical_context)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -235,7 +257,7 @@ def assign_triage_level(
     clinical_rules = _parse_json_input(clinical_rules_json, {})
     
     prompt = get_assign_triage_level_prompt(red_flags, risk_scores, differential, clinical_rules)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -258,7 +280,7 @@ def generate_recommendations(
     risk_scores = _parse_json_input(risk_scores_json, {})
     
     prompt = get_generate_recommendations_prompt(diagnosis, triage, differential, risk_scores)
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
 
 @tool
@@ -291,5 +313,5 @@ def format_clinical_report(
         diagnosis, triage, differential, risk_scores, recommendations, 
         clinical_rules, rag_hits, transcript
     )
-    return _call_openai(prompt)
+    return _call_llm(prompt)
 
